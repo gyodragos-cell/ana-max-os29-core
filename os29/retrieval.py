@@ -250,7 +250,22 @@ def _local_document_sources(store: Store) -> list[dict[str, Any]]:
     return output
 
 
-def _source_documents(store: Store) -> list[dict[str, Any]]:
+def _source_documents(store: Store, invalid_sources: Counter | None = None) -> list[dict[str, Any]]:
+    if invalid_sources is None:
+        invalid_sources = Counter()
+
+    def decode_source(raw: str, expected_type: type, source: str) -> Any:
+        try:
+            value = json.loads(raw)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            value = None
+        if not isinstance(value, expected_type) or (
+            expected_type is list and any(not isinstance(item, str) or not item.strip() for item in value)
+        ):
+            invalid_sources[source] += 1
+            return None
+        return value
+
     docs: list[dict[str, Any]] = []
     with store._connect() as conn:
         event_rows = conn.execute(
@@ -286,7 +301,9 @@ def _source_documents(store: Store) -> list[dict[str, Any]]:
             continue
 
     for row in incident_rows:
-        evidence_ids = json.loads(row["evidence_event_ids_json"])
+        evidence_ids = decode_source(row["evidence_event_ids_json"], list, "incident")
+        if evidence_ids is None:
+            continue
         body = " ".join([
             str(row["summary"]), str(row["cause_hypothesis"]),
             " ".join(str(x) for x in evidence_ids),
@@ -300,9 +317,8 @@ def _source_documents(store: Store) -> list[dict[str, Any]]:
         ))
 
     for row in capsule_rows:
-        try:
-            capsule = json.loads(row["capsule_json"])
-        except (json.JSONDecodeError, TypeError):
+        capsule = decode_source(row["capsule_json"], dict, "capsule")
+        if capsule is None:
             continue
         # Index the mission-relevant summary only; avoid bulk payloads and arbitrary nested dumps.
         parts: list[str] = []
@@ -325,7 +341,9 @@ def _source_documents(store: Store) -> list[dict[str, Any]]:
         ))
 
     for row in experience_rows:
-        source_ids = json.loads(row["source_event_ids_json"])
+        source_ids = decode_source(row["source_event_ids_json"], list, "experience")
+        if source_ids is None:
+            continue
         body = (
             f"problem: {row['problem_key']}\n"
             f"cause: {row['cause']}\n"
@@ -354,9 +372,8 @@ def _source_documents(store: Store) -> list[dict[str, Any]]:
             metadata={"kind": row["kind"], "name": row["name"], "status": row["status"], "owner": row["owner"]},
         ))
     for row in session_rows:
-        try:
-            payload = json.loads(row["payload_json"])
-        except (json.JSONDecodeError, TypeError):
+        payload = decode_source(row["payload_json"], dict, "session")
+        if payload is None:
             continue
         # Index concise session facts; full transcript excerpts remain bounded and redacted.
         body = "\n".join([
@@ -386,7 +403,8 @@ def _source_documents(store: Store) -> list[dict[str, Any]]:
 
 def refresh_memory_index(store: Store) -> dict[str, Any]:
     """Incrementally synchronize safe local source summaries into the SQLite FTS5 index."""
-    docs = _source_documents(store)
+    invalid_sources: Counter = Counter()
+    docs = _source_documents(store, invalid_sources)
     inserted = updated = unchanged = 0
     with store._connect() as conn:
         existing_rows = conn.execute("SELECT doc_id, content_hash FROM memory_documents").fetchall()
@@ -438,6 +456,7 @@ def refresh_memory_index(store: Store) -> dict[str, Any]:
         "unchanged": unchanged,
         "deleted": len(stale),
         "source_counts": dict(sorted(counts.items())),
+        "invalid_source_counts": dict(sorted(invalid_sources.items())),
     }
 
 
