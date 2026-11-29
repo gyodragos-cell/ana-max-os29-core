@@ -198,3 +198,42 @@ def test_local_document_index_preserves_content_past_2000_chars_and_redacts_late
     indexed_text = json.dumps([dict(row) for row in rows], ensure_ascii=True)
     assert tail_marker in indexed_text
     assert secret not in indexed_text
+
+
+@pytest.mark.parametrize("source,raw", [
+    ("incident", "{"), ("incident", "null"), ("incident", '{"fake":"id"}'),
+    ("experience", "{"), ("experience", "null"), ("experience", "[42]"),
+    ("capsule", "null"), ("capsule", "[]"), ("capsule", '"objective"'),
+    ("session", "null"), ("session", "[]"), ("session", '"summary"'),
+])
+def test_invalid_source_json_does_not_block_healthy_memory(tmp_path, source, raw):
+    store = Store(tmp_path / "corrupt-source.db")
+    event = store.record_event(TraceEvent(
+        trace_id="healthy-trace", source="pytest", component="memory",
+        kind="test", action="healthyretrievalmarker", outcome="success",
+    ).to_dict())
+    now = "2026-01-01T00:00:00Z"
+    inserts = {
+        "incident": ("INSERT INTO incidents VALUES (?,?,?,?,?,?,?,?,?)",
+                     ("broken", "trace", "bad", "open", "bad", "bad", raw, now, now)),
+        "experience": ("INSERT INTO experiences VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                       ("broken", "bad", "bad", "bad", "success", "validated", None, raw, 1.0, 0, now, now)),
+        "capsule": ("INSERT INTO mission_capsules VALUES (?,?,?,?,?)",
+                    ("broken", "bad", "open", raw, now)),
+        "session": ("INSERT INTO session_records VALUES (?,?,?,?,?,?,?,?)",
+                    ("broken", now, None, "pytest", "bad", raw, "hash", 0)),
+    }
+    table, column, id_column = {
+        "incident": ("incidents", "evidence_event_ids_json", "incident_id"),
+        "experience": ("experiences", "source_event_ids_json", "lesson_id"),
+        "capsule": ("mission_capsules", "capsule_json", "mission_id"),
+        "session": ("session_records", "payload_json", "session_id"),
+    }[source]
+    with store._connect() as conn:
+        conn.execute(*inserts[source])
+    result = search_memory(store, "healthyretrievalmarker")
+    assert [r["source_ref"] for r in result["results"]] == [event["event_id"]]
+    assert result["index_refresh"]["invalid_source_counts"] == {source: 1}
+    with store._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM memory_documents WHERE doc_id=?", (source + ":broken",)).fetchone()[0] == 0
+        assert conn.execute(f"SELECT {column} FROM {table} WHERE {id_column}=?", ("broken",)).fetchone()[0] == raw
